@@ -1,0 +1,52 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "lanes",
+  "title": "Lanes",
+  "description": "Every lane and the manager of lanes, live: state, how long, context use and a stuck flag. Enter opens one in iTerm.",
+  "icon": "icon.png",
+  "author": "helloseyedjafari",
+  "platforms": [
+    "macOS"
+  ],
+  "categories": [
+    "Developer Tools"
+  ],
+  "license": "MIT",
+  "private": true,
+  "commands": [
+    {
+      "name": "lanes",
+      "title": "Lanes",
+      "description": "Every lane and the manager, live: open one in iTerm",
+      "mode": "view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "scriptsDir",
+      "type": "textfield",
+      "required": false,
+      "default": "~/.config/lanes/raycast",
+      "title": "lanes Raycast scripts folder",
+      "description": "The folder `lanes install-raycast` put the lanes Raycast scripts in (lanes-status.sh, lanes-attach.sh, lanes-pause.sh, lanes-resume.sh). They carry the PATH and environment lanes needs, so this extension needs nothing else."
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^2.16.2"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.2.0",
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "eslint": "^9.22.0",
+    "prettier": "^3.5.3",
+    "typescript": "^6.0.3"
+  },
+  "scripts": {
+    "dev": "ray develop",
+    "build": "ray build -e dist",
+    "lint": "ray lint",
+    "fix-lint": "ray lint --fix",
+    "test": "node --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/model.test.ts"
+  }
+}

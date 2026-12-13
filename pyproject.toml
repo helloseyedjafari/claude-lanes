@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lanes"
+version = "0.1.0"
+description = "Keeps Claude Code sessions running one command after another."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/helloseyedjafari/claude-lanes"
+Repository = "https://github.com/helloseyedjafari/claude-lanes"
+
+[project.scripts]
+lanes = "lanes.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lanes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
