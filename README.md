@@ -87,7 +87,7 @@ The first run in each project folder stops at Claude Code's folder-trust prompt:
 |---|---|
 | `lanes start` | Start the daemon, the manager and every lane that is not paused or crashed. |
 | `lanes status` | Every lane and the manager: state, how long, context, activity and a note. |
-| `lanes attach <lane-or-manager>` | Watch a session in tmux. |
+| `lanes attach [<lane-or-manager>]` | Watch a session in tmux. Without a name, pick one from a list (↑/↓ and Enter). |
 | `lanes pause <lane-or-project>` | Pause after the current run. |
 | `lanes resume <lane-or-project>` | Start a paused lane's next run. |
 | `lanes next <lane> <command…>` | Queue a one-off command for the lane's next run, in place of its usual one. |

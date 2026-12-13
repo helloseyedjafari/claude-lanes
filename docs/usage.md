@@ -29,7 +29,7 @@ The first run in each project folder, and the manager's own folder, stops at Cla
 | `lanes restart <lane>` | Start a crashed or stopped lane again. |
 | `lanes reload` | Re-read the config. |
 | `lanes reports <lane> [--last \| --list]` | Print the lane's newest saved report, or list the report files, newest first. |
-| `lanes attach <lane-or-manager>` | Watch a session in tmux. |
+| `lanes attach [<lane-or-manager>]` | Watch a session in tmux. Without a name, pick one from a list (↑/↓ and Enter). |
 | `lanes install-skill` | Install the manager skill. |
 | `lanes install-agent` | Start the daemon at login. |
 | `lanes install-raycast [--dir DIR]` | Write the Raycast script commands. See [Raycast](raycast.md#script-commands). |

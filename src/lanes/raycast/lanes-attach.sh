@@ -27,7 +27,33 @@ case "$lane" in
     exit 1
     ;;
 esac
-cmd="env PATH=$(sq "$PATH") $(sq "$LANES") attach -- $(sq "$lane")"
+
+# Typed into the new window (below), this script runs again there and attaches in place, with the
+# PATH it was installed with, so `lanes attach` finds tmux whatever the new window's shell has.
+if [ "${LANES_ATTACH_HERE:-}" = 1 ]; then
+  exec "$LANES" attach -- "$lane"
+fi
+
+# What is typed is kept short. The new window's shell is still starting when the text arrives, and
+# the terminal keeps only so much of a line nobody has read yet (1024 bytes on macOS): a longer
+# line loses its end, Enter included, and never runs. A developer's PATH alone is often longer, so
+# it is not typed: the script sets it itself.
+self=${BASH_SOURCE[0]}
+case "$self" in
+  /*) ;;
+  *) self=$PWD/$self ;;
+esac
+case "$self" in
+  *[[:cntrl:]]*)
+    echo 'lanes attach: the path of this script has a control character'
+    exit 1
+    ;;
+esac
+cmd="env LANES_ATTACH_HERE=1 /bin/bash $(sq "$self") $(sq "$lane")"
+if [ "$(LC_ALL=C; printf '%s' "${#cmd}")" -gt 1000 ]; then
+  echo 'lanes attach: the lane name or the path of this script is too long to type into a terminal'
+  exit 1
+fi
 
 # Is iTerm installed? A test of the app's folder, because `open -Ra iTerm` would reveal the app
 # in Finder. LANES_ITERM_APPS (colon-separated; Raycast never sets it) overrides where to look.

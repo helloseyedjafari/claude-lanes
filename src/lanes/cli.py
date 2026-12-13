@@ -32,6 +32,8 @@ SOCKET_ENV = "LANES_TMUX_SOCKET"  # lets tests (and the curious) keep off the `l
 NOT_RUNNING = "lanes daemon isn't running (lanes start)"
 _START_WAIT_SECONDS = 10.0
 _NOTE_WIDTH = 70
+_STATUS_HEADER = ("LANE", "STATE", "FOR", "CONTEXT", "ACTIVITY", "NOTE")
+_PICKER_HINT = "↑/↓ choose · enter attach · q cancel"
 _ASKING_NOTE = "asking: "  # how the machine starts a lane's note for a permission question
 # Lanes in these states have no session of lanes' own open, so `lanes status` shows no context figure
 # and nothing it is doing for them, whatever session has their old id now.
@@ -275,10 +277,10 @@ def _snapshot(state_dir: Path) -> dict[str, Any]:
     }
 
 
-def _table(snapshot: dict[str, Any], state_dir: Path) -> str:
-    """The text of `lanes status`: a summary line, a table of the lanes and the manager, and the
-    daemon line."""
-    from lanes import daemon
+def _status_rows(snapshot: dict[str, Any]) -> list[tuple[str, ...]]:
+    """The cells of the table `lanes status` shows: the header, a row for each lane in order, then
+    the manager's. The first cell is the name of the session the row is about (`manager` for the
+    manager), which is what `lanes attach` takes."""
     from lanes.overview import Activity
 
     now = time.time()
@@ -309,6 +311,37 @@ def _table(snapshot: dict[str, Any], state_dir: Path) -> str:
             case never:
                 assert_never(never)
 
+    def row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
+        return (
+            name,
+            item["state"],
+            age(item["since"]),
+            context(item),
+            activity(item),
+            note(item["note"]),
+        )
+
+    rows: list[tuple[str, ...]] = [_STATUS_HEADER]
+    rows += [row(lane["id"], lane) for lane in snapshot["lanes"]]
+    rows.append(row("manager", snapshot["manager"]))
+    return rows
+
+
+def _aligned(rows: list[tuple[str, ...]]) -> list[str]:
+    """One line for each row, the columns padded to the widest cell of any of the rows (the last
+    column is not padded)."""
+    widths = [max(len(row[i]) for row in rows) for i in range(len(_STATUS_HEADER) - 1)]
+    return [
+        "  ".join([*(row[i].ljust(widths[i]) for i in range(len(widths))), row[-1]]).rstrip()
+        for row in rows
+    ]
+
+
+def _table(snapshot: dict[str, Any], state_dir: Path) -> str:
+    """The text of `lanes status`: a summary line, a table of the lanes and the manager, and the
+    daemon line."""
+    from lanes import daemon
+
     def words(state: str) -> str:
         return state.lower().replace("_", " ")
 
@@ -321,33 +354,8 @@ def _table(snapshot: dict[str, Any], state_dir: Path) -> str:
     if counts:
         summary += ": " + ", ".join(f"{count} {words(state)}" for state, count in counts.items())
 
-    rows = [("LANE", "STATE", "FOR", "CONTEXT", "ACTIVITY", "NOTE")]
-    for lane in lanes:
-        rows.append(
-            (
-                lane["id"],
-                lane["state"],
-                age(lane["since"]),
-                context(lane),
-                activity(lane),
-                note(lane["note"]),
-            )
-        )
-    rows.append(
-        (
-            "manager",
-            manager["state"],
-            age(manager["since"]),
-            context(manager),
-            activity(manager),
-            note(manager["note"]),
-        )
-    )
-    widths = [max(len(row[i]) for row in rows) for i in range(5)]
     lines = [f"{summary} · manager {words(manager['state'])}"]
-    lines += [
-        "  ".join([*(row[i].ljust(widths[i]) for i in range(5)), row[5]]).rstrip() for row in rows
-    ]
+    lines += _aligned(_status_rows(snapshot))
     if snapshot["daemon"] == "running":
         pid = daemon.read_pid(state_dir)
         lines.append(f"daemon: running (pid {pid})" if pid else "daemon: running")
@@ -635,11 +643,53 @@ def _cmd_reports(args: argparse.Namespace) -> int:
     return 0
 
 
+def _attach(tmux: Tmux, name: str) -> int:
+    # Inside the developer's own tmux, TMUX would make the nested attach refuse.
+    os.environ.pop("TMUX", None)
+    argv = tmux.attach_argv(name)
+    os.execvp(argv[0], argv)
+    return 0  # only reached when exec is replaced, as in tests
+
+
+def _on_a_terminal() -> bool:
+    """Whether there is a person to ask: input and output are both a terminal."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _pick_and_attach(tmux: Tmux) -> int:
+    """`lanes attach` without a name: list the running sessions the way `lanes status` does, in the
+    same order (the lanes, the manager, then any other session of the lanes tmux), and attach to
+    the one chosen. Nothing chosen is not an error."""
+    running = tmux.sessions()
+    if not running:
+        _err("no lanes are running (lanes status shows what is)")
+        return 1
+    rows = _status_rows(_snapshot(paths.state_dir()))
+    header, known = rows[0], rows[1:]
+    known_names = {row[0] for row in known}
+    listed = [row for row in known if row[0] in running]
+    listed += [
+        (name, *("-" for _ in header[1:])) for name in sorted(running) if name not in known_names
+    ]
+    if not _on_a_terminal():
+        _err("name the session to attach to: lanes attach <name>")
+        for row in listed:
+            _err(f"  {row[0]}")
+        return 1
+    from lanes import picker
+
+    lines = _aligned([header, *listed])
+    chosen = picker.pick(lines[0], lines[1:], _PICKER_HINT)
+    return 0 if chosen is None else _attach(tmux, listed[chosen][0])
+
+
 def _cmd_attach(args: argparse.Namespace) -> int:
     from lanes.tmux import TmuxError
 
     tmux = make_tmux()
     try:
+        if args.name is None:
+            return _pick_and_attach(tmux)
         running = tmux.has(args.name)
     except TmuxError as exc:
         _err(f"error: {exc}")
@@ -647,11 +697,7 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     if not running:
         _err(f"no session named {args.name} is running (lanes status shows what is)")
         return 1
-    # Inside the developer's own tmux, TMUX would make the nested attach refuse.
-    os.environ.pop("TMUX", None)
-    argv = tmux.attach_argv(args.name)
-    os.execvp(argv[0], argv)
-    return 0  # only reached when exec is replaced, as in tests
+    return _attach(tmux, args.name)
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
@@ -822,8 +868,12 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--last", action="store_true", help="print the newest report (default)")
     which.add_argument("--list", action="store_true", help="print the report paths, newest first")
 
-    sub = add("attach", "watch a lane (or the manager) in tmux", _cmd_attach)
-    sub.add_argument("name", metavar="lane-or-manager")
+    sub = add(
+        "attach",
+        "watch a lane (or the manager) in tmux; without a name, pick one from a list",
+        _cmd_attach,
+    )
+    sub.add_argument("name", nargs="?", metavar="lane-or-manager")
 
     add("install-skill", "copy the manager skill to ~/.claude/skills/lanes", _cmd_install_skill)
     add(

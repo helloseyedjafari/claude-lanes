@@ -8,12 +8,15 @@ import fcntl
 import json
 import os
 import plistlib
+import pty
 import re
+import select
 import shlex
 import shutil
 import stat
 import subprocess
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from importlib import resources
@@ -1275,7 +1278,9 @@ class Terminals:
     They record what they are given and open nothing. `.iterm_apps` is the `LANES_ITERM_APPS` a
     run gets: by default a folder that exists, so iTerm counts as installed. `.osascript_status`
     and `.osascript_error` are how `osascript` ends. A call to `open` is recorded in `.open_log`
-    and fails: Attach must not need `open` (`open -Ra` reveals the app in Finder).
+    and fails: Attach must not need `open` (`open -Ra` reveals the app in Finder). The fake `lanes`
+    writes its arguments to `.lanes_log` and the PATH it was given to `.path_log`. `.extra_path`
+    goes on the baked PATH after the fakes, as a developer's long PATH would.
     """
 
     def __init__(self, root: Path) -> None:
@@ -1284,6 +1289,8 @@ class Terminals:
         self.script_log = root / "osascript-script"
         self.open_log = root / "open-argv"
         self.lanes_log = root / "lanes-argv"
+        self.path_log = root / "lanes-path"
+        self.extra_path = ""
         self.iterm_app = root / "apps" / "iTerm.app"
         self.iterm_app.mkdir(parents=True)
         self.iterm_apps = str(self.iterm_app)
@@ -1304,10 +1311,14 @@ class Terminals:
             f"exit {self.osascript_status}\n",
         )
         fake_executable(
-            self.bin / "lanes", f"printf '%s\\0' \"$@\" > {shlex.quote(str(self.lanes_log))}\n"
+            self.bin / "lanes",
+            f"printf '%s\\0' \"$@\" > {shlex.quote(str(self.lanes_log))}\n"
+            f"printf '%s' \"$PATH\" > {shlex.quote(str(self.path_log))}\n",
         )
-        # Only the fakes are on the PATH, so nothing real could open a window.
-        written = install.install_raycast(self.dest, {"PATH": str(self.bin)})
+        # Only the fakes are on the PATH (and folders that do not exist), so nothing real could
+        # open a window.
+        path = str(self.bin) + (f":{self.extra_path}" if self.extra_path else "")
+        written = install.install_raycast(self.dest, {"PATH": path})
         return next(script for script in written if script.name == "lanes-attach.sh")
 
     def run(self, script: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
@@ -1325,6 +1336,20 @@ def terminals(tmp_path):
     return Terminals(tmp_path)
 
 
+def run_typed(terminals: Terminals) -> list[str]:
+    """Run the command the terminal was asked to type, as a shell in the new window would (with
+    none of the developer's startup files), and return what the fake `lanes` was given."""
+    terminals.lanes_log.unlink(missing_ok=True)
+    ran = subprocess.run(
+        ["/bin/bash", "--norc", "--noprofile", "-c", terminals.command],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stderr
+    return recorded_args(terminals.lanes_log)
+
+
 def test_raycast_attach_builds_a_quoted_command(terminals):
     script = terminals.install()
 
@@ -1333,16 +1358,9 @@ def test_raycast_attach_builds_a_quoted_command(terminals):
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines()[-1] == "attached to a b"
     assert not terminals.open_log.exists()
-    assert terminals.command.startswith("env PATH=")
-    assert terminals.command.endswith(" attach -- 'a b'")
-    assert shlex.split(terminals.command) == [
-        "env",
-        f"PATH={terminals.bin}",
-        str(terminals.bin / "lanes"),
-        "attach",
-        "--",
-        "a b",
-    ]
+    # The window is sent this script again, to attach in place: a short line, PATH not in it.
+    assert terminals.command == f"env LANES_ATTACH_HERE=1 /bin/bash '{script}' 'a b'"
+    assert run_typed(terminals) == ["attach", "--", "a b"]
     applescript = terminals.script_log.read_text(encoding="utf-8")
     assert "on run argv" in applescript
     assert "item 1 of argv" in applescript
@@ -1358,7 +1376,7 @@ def test_raycast_attach_defaults_to_the_manager(terminals):
 
         assert done.returncode == 0, done.stderr
         assert done.stdout.splitlines()[-1] == "attached to manager"
-        assert shlex.split(terminals.command)[-3:] == ["attach", "--", "manager"]
+        assert run_typed(terminals) == ["attach", "--", "manager"]
 
 
 def test_raycast_attach_never_puts_the_lane_in_the_applescript(terminals):
@@ -1368,7 +1386,7 @@ def test_raycast_attach_never_puts_the_lane_in_the_applescript(terminals):
     done = terminals.run(script, lane)
 
     assert done.returncode == 0, done.stderr
-    assert shlex.split(terminals.command)[-3:] == ["attach", "--", lane]
+    assert shlex.split(terminals.command)[-1] == lane
     assert lane not in terminals.script_log.read_text(encoding="utf-8")
 
 
@@ -1389,7 +1407,7 @@ def test_raycast_attach_ends_option_parsing_before_the_lane(terminals):
     done = terminals.run(script, "-h")
 
     assert done.returncode == 0, done.stderr
-    assert terminals.command.endswith(" attach -- '-h'")
+    assert run_typed(terminals) == ["attach", "--", "-h"]
 
 
 def test_raycast_attach_uses_iterm_when_its_app_is_there_and_opens_nothing(terminals):
@@ -1418,7 +1436,7 @@ def test_raycast_attach_uses_terminal_when_iterm_is_missing(terminals):
     assert 'tell application "Terminal"' in applescript
     assert "iTerm" not in applescript
     assert "do script (item 1 of argv)" in applescript
-    assert shlex.split(terminals.command)[-3:] == ["attach", "--", "app"]
+    assert run_typed(terminals) == ["attach", "--", "app"]
     assert not terminals.open_log.exists()
 
 
@@ -1490,6 +1508,105 @@ def test_raycast_attach_command_reaches_lanes_unchanged_in_the_shell_that_reads_
         assert ran.returncode == 0, (lane, ran.stderr)
         assert recorded_args(terminals.lanes_log) == ["attach", "--", lane], lane
     assert list(work.iterdir()) == []  # `$(touch x)` ran nothing
+
+
+# A PATH much longer than any terminal keeps of a line typed ahead (1024 bytes on macOS, 4096 on
+# Linux): a developer's PATH with a few tool managers in it is easily 1700.
+LONG_PATH = ":".join(f"/nowhere/{'tool' * 10}/{n}/bin" for n in range(120))
+
+
+def type_ahead_and_run(command: str, cwd: Path, wait_for: Path) -> bool:
+    """Type `command` and Enter into a new terminal before its shell has started, as iTerm's
+    `write text` does into a window that just opened, then start bash on it. True when bash ran
+    the command (`wait_for` appeared) within 20 seconds.
+
+    The terminal holds the typed line for whoever reads first, in its line-editing (canonical)
+    mode, and keeps only so many bytes of it: a longer line loses its end, Enter included, so the
+    shell never gets a command to run. bash runs non-interactively (its stderr is not the
+    terminal), so it reads the line exactly as the terminal hands it over."""
+    master, slave = pty.openpty()
+    try:
+        os.set_blocking(master, False)
+        os.write(master, (command + "\n").encode("utf-8"))
+        shell = subprocess.Popen(
+            ["/bin/bash", "--norc", "--noprofile"],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not wait_for.exists():
+                # Read what the terminal echoes, so it can never fill up and stall the shell.
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        pass
+            return wait_for.exists()
+        finally:
+            shell.kill()
+            shell.wait(timeout=10)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_raycast_attach_command_runs_when_typed_before_the_shell_starts(terminals, tmp_path):
+    terminals.extra_path = LONG_PATH
+    script = terminals.install()
+    work = tmp_path / "cwd"
+    work.mkdir()
+
+    done = terminals.run(script, "app")
+
+    assert done.returncode == 0, done.stderr
+    assert len(terminals.command.encode("utf-8")) <= 1000
+    assert type_ahead_and_run(terminals.command, work, terminals.lanes_log), len(terminals.command)
+    assert recorded_args(terminals.lanes_log) == ["attach", "--", "app"]
+    # `lanes attach` still gets the PATH the script was installed with, so it finds tmux.
+    assert terminals.path_log.read_text(encoding="utf-8") == f"{terminals.bin}:{LONG_PATH}"
+
+
+def test_raycast_attach_types_the_scripts_full_path_when_run_by_a_relative_one(terminals):
+    script = terminals.install()
+
+    done = subprocess.run(
+        ["/usr/bin/env", "-i", f"LANES_ITERM_APPS={terminals.iterm_apps}", "/bin/bash",
+         script.name, "app"],
+        cwd=script.parent,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert shlex.split(terminals.command)[3] == str(script)
+    assert run_typed(terminals) == ["attach", "--", "app"]
+
+
+def test_raycast_attach_refuses_what_is_too_long_to_type(terminals):
+    script = terminals.install()
+
+    done = terminals.run(script, "a" * 1000)
+
+    assert done.returncode == 1
+    assert done.stdout.splitlines()[-1] == (
+        "lanes attach: the lane name or the path of this script is too long to type into a terminal"
+    )
+    assert not terminals.argv_log.exists()  # no terminal was asked to type anything
+
+
+def test_raycast_attach_in_place_refuses_a_lane_with_a_control_character(terminals):
+    script = terminals.install()
+
+    done = terminals.run(script, "a\nb", env={"LANES_ATTACH_HERE": "1"})
+
+    assert done.returncode == 1
+    assert done.stdout.splitlines()[-1] == "lanes attach: a lane name has no control characters"
+    assert not terminals.lanes_log.exists()
 
 
 def test_the_raycast_scripts_are_packaged_with_lanes():

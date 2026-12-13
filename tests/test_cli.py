@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from lanes import asking, cli, daemon, inbox, outside
+from lanes import asking, cli, daemon, inbox, outside, picker
 from lanes.config import EXAMPLE_CONFIG
 from lanes.outside import OpenSession
 from lanes.reports import save_report
@@ -1677,6 +1677,201 @@ def test_attach_to_a_session_that_is_not_running_says_so(env, monkeypatch, capsy
 
     assert run("attach", "manager") == 1
     assert "manager" in capsys.readouterr().err
+
+
+STATUS_HEADER = ["LANE", "STATE", "FOR", "CONTEXT", "ACTIVITY", "NOTE"]
+PICKER_HINT = "\u2191/\u2193 choose \u00b7 enter attach \u00b7 q cancel"
+
+
+class PickerStub:
+    """Stands in for the picker: records what it was shown, answers with the index it is told."""
+
+    def __init__(self, answer: int | None) -> None:
+        self.answer = answer
+        self.shown: list[tuple[str, list[str], str]] = []
+
+    def __call__(self, header: str, rows, hint: str) -> int | None:
+        self.shown.append((header, list(rows), hint))
+        return self.answer
+
+
+@pytest.fixture
+def chooser(env, monkeypatch):
+    """`lanes attach` on a terminal, with a picker that answers as told: `chooser(running, answer)`
+    gives back the stub, and exec calls land in `.execs`."""
+
+    def set_up(running: set[str], answer: int | None) -> PickerStub:
+        stub = PickerStub(answer)
+        monkeypatch.setattr(cli, "make_tmux", lambda: StubTmux(running))
+        monkeypatch.setattr(cli, "_on_a_terminal", lambda: True)
+        monkeypatch.setattr(picker, "pick", stub)
+        stub.execs = []  # type: ignore[attr-defined]
+        monkeypatch.setattr(
+            os, "execvp", lambda file, args: stub.execs.append((file, args, "TMUX" in os.environ))  # type: ignore[attr-defined]
+        )
+        return stub
+
+    return set_up
+
+
+def test_attach_takes_no_name_to_mean_pick_one():
+    assert cli.build_parser().parse_args(["attach"]).name is None
+    assert cli.build_parser().parse_args(["attach", "p-impl"]).name == "p-impl"
+
+
+def test_attach_without_a_name_attaches_to_the_row_that_was_picked(env, chooser, monkeypatch):
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,123,0")
+    env.write_config()
+    picked = chooser({"p-plan", "p-impl", "manager"}, answer=1)
+
+    assert run("attach") == 0
+
+    assert picked.execs == [
+        ("tmux", ["tmux", "-L", "stub", "attach-session", "-t", "=p-impl"], False)
+    ]
+
+
+def test_attach_without_a_name_offers_the_running_sessions_in_status_order(env, chooser):
+    env.write_config()
+    # p-plan is not running, so it is not offered. "stray" is a session the status does not know.
+    picked = chooser({"stray", "manager", "p-impl", "alpha"}, answer=0)
+
+    run("attach")
+
+    [(header, rows, hint)] = picked.shown
+    assert header.split() == STATUS_HEADER
+    assert [row.split()[0] for row in rows] == ["p-impl", "manager", "alpha", "stray"]
+    assert hint == PICKER_HINT
+
+
+def test_attach_without_a_name_attaches_to_the_session_not_the_row_position(env, chooser):
+    env.write_config()
+    picked = chooser({"stray", "manager", "p-impl", "alpha"}, answer=3)
+
+    run("attach")
+
+    assert picked.execs[0][1][-1] == "=stray"
+
+
+def test_a_session_the_status_does_not_know_shows_its_name_and_dashes(env, chooser):
+    env.write_config()
+    picked = chooser({"stray"}, answer=0)
+
+    run("attach")
+
+    [(header, rows, _)] = picked.shown
+    assert rows[0].split() == ["stray", "-", "-", "-", "-", "-"]
+    assert rows[0].index("-") == header.index("STATE")
+
+
+def test_the_picker_rows_are_the_status_rows_of_the_same_sessions(env, running, chooser, capsys):
+    env.write_config()
+    seed_overview(env, time.time())
+    assert run("status") == 0
+    status = capsys.readouterr().out.splitlines()
+    picked = chooser({"p-plan", "p-impl", "manager"}, answer=0)
+
+    run("attach")
+
+    [(header, rows, _)] = picked.shown
+    assert [header, *rows] == status[1:-1]  # the table lines: the header, the lanes, the manager
+    assert "\u26a0 quiet 20m" in rows[0] and "34%" in rows[0]
+
+
+def test_the_columns_are_padded_for_the_listed_sessions_only(env, chooser):
+    env.write_config()
+    picked = chooser({"p-impl"}, answer=0)  # not the longer "manager": the first column is 6 wide
+
+    run("attach")
+
+    [(header, rows, _)] = picked.shown
+    assert header.startswith("LANE    STATE")
+    assert rows[0].startswith("p-impl  STOPPED")
+
+
+def test_attach_without_a_name_and_nothing_chosen_does_nothing(env, chooser, capsys):
+    env.write_config()
+    picked = chooser({"p-plan", "manager"}, answer=None)
+
+    assert run("attach") == 0
+
+    assert picked.execs == []
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+
+
+def test_attach_without_a_name_and_nothing_running_says_so(env, chooser, capsys):
+    env.write_config()
+    picked = chooser(set(), answer=0)
+
+    assert run("attach") == 1
+
+    assert capsys.readouterr().err == "no lanes are running (lanes status shows what is)\n"
+    assert picked.shown == [] and picked.execs == []
+
+
+def test_attach_without_a_name_off_a_terminal_lists_the_names_and_draws_nothing(
+    env, chooser, monkeypatch, capsys
+):
+    env.write_config()
+    picked = chooser({"stray", "manager", "p-impl", "p-plan"}, answer=0)
+    monkeypatch.setattr(cli, "_on_a_terminal", lambda: False)
+
+    assert run("attach") == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        "name the session to attach to: lanes attach <name>",
+        "  p-plan",
+        "  p-impl",
+        "  manager",
+        "  stray",
+    ]
+    assert picked.shown == [] and picked.execs == []
+
+
+def test_attach_without_a_name_when_tmux_fails_reports_it(env, monkeypatch, capsys):
+    from lanes.tmux import TmuxError
+
+    class Broken(StubTmux):
+        def sessions(self) -> set[str]:
+            raise TmuxError("tmux -L lanes list-sessions failed: boom")
+
+    monkeypatch.setattr(cli, "make_tmux", lambda: Broken(set()))
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec"))
+
+    assert run("attach") == 1
+
+    assert capsys.readouterr().err == "error: tmux -L lanes list-sessions failed: boom\n"
+
+
+def test_attach_with_a_name_never_opens_the_picker(env, chooser):
+    picked = chooser({"p-impl"}, answer=0)
+
+    run("attach", "p-impl")
+
+    assert picked.shown == []
+    assert picked.execs[0][1][-1] == "=p-impl"
+
+
+class FakeStream:
+    def __init__(self, tty: bool) -> None:
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+
+@pytest.mark.parametrize(
+    ("stdin", "stdout", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+def test_the_picker_needs_both_input_and_output_on_a_terminal(monkeypatch, stdin, stdout, expected):
+    monkeypatch.setattr(sys, "stdin", FakeStream(stdin))
+    monkeypatch.setattr(sys, "stdout", FakeStream(stdout))
+
+    assert cli._on_a_terminal() is expected
 
 
 # --- install-raycast ---------------------------------------------------------------------
